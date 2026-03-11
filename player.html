@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Jogador — Quiz Desastres Naturais (COBRADE)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root { color-scheme: light dark; }
+    button { touch-action: manipulation; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 antialiased">
+  <main class="max-w-lg mx-auto p-4 sm:p-6 space-y-4">
+    <header class="text-center">
+      <h1 class="text-xl sm:text-2xl font-bold">Jogador — Desastres Naturais</h1>
+      <p class="text-xs text-slate-600">Responda rápido! 20s por pergunta</p>
+    </header>
+
+    <!-- PASSO 1: CONFIG (opcional se vier no link) -->
+    <section id="cfgStep" class="bg-white rounded-xl shadow ring-1 ring-slate-200 p-4 space-y-3 hidden">
+      <h2 class="font-semibold">1) Cole sua configuração do Firebase</h2>
+      <textarea id="cfg" class="w-full border rounded p-2 text-xs font-mono" rows="6" placeholder='{
+  "apiKey": "...",
+  "authDomain": "...",
+  "projectId": "...",
+  "storageBucket": "...",
+  "messagingSenderId": "...",
+  "appId": "..."
+}'></textarea>
+      <button id="btnConnect" class="w-full px-4 py-2 rounded bg-indigo-600 text-white">Conectar</button>
+      <div id="connStatus" class="text-sm text-slate-600"></div>
+    </section>
+
+    <!-- PASSO 2: ENTRAR NA SALA -->
+    <section id="joinStep" class="bg-white rounded-xl shadow ring-1 ring-slate-200 p-4 space-y-3 hidden">
+      <h2 class="font-semibold">2) Entrar na sala</h2>
+      <input id="room" class="w-full border rounded px-3 py-2" placeholder="Código da sala (ex.: 123456)" inputmode="numeric" />
+      <input id="name" class="w-full border rounded px-3 py-2" placeholder="Seu nome" />
+      <button id="btnJoin" class="w-full px-4 py-2 rounded bg-green-600 text-white">Entrar</button>
+    </section>
+
+    <!-- AGUARDANDO -->
+    <section id="waitStep" class="bg-white rounded-xl shadow ring-1 ring-slate-200 p-4 space-y-2 hidden">
+      <h2 class="font-semibold">Aguardando início…</h2>
+      <p class="text-sm text-slate-600">Fique nessa tela. O jogo começará em instantes.</p>
+    </section>
+
+    <!-- QUIZ -->
+    <section id="quizStep" class="bg-white rounded-xl shadow ring-1 ring-slate-200 p-4 space-y-4 hidden">
+      <div class="flex items-center justify-between">
+        <div class="text-sm text-slate-600">Pergunta <span id="qIdx">1</span>/<span id="qTotal">10</span></div>
+        <div class="font-mono text-lg"><span id="time">20</span>s</div>
+      </div>
+      <div class="w-full h-2 bg-slate-200 rounded">
+        <div id="bar" class="h-2 rounded bg-green-500" style="width: 100%"></div>
+      </div>
+      <h2 id="question" class="text-lg font-semibold">—</h2>
+      <div id="options" class="grid grid-cols-1 sm:grid-cols-2 gap-2"></div>
+      <div id="hint" class="text-sm text-slate-600 hidden">✅ Resposta registrada!</div>
+    </section>
+
+    <!-- RANKING / FIM -->
+    <section id="endStep" class="bg-white rounded-xl shadow ring-1 ring-slate-200 p-4 space-y-2 hidden">
+      <h2 class="font-semibold">Fim de jogo</h2>
+      <p class="text-sm text-slate-600">Confira o ranking na tela do anfitrião.</p>
+    </section>
+  </main>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getFirestore, doc, setDoc, getDoc, updateDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+    const $ = (s) => document.querySelector(s);
+    const url = new URL(location.href);
+    const b64Cfg = url.searchParams.get("cfg");
+    const presetRoom = url.searchParams.get("room");
+
+    let app, db, roomId = null, meId = null;
+    let localTimer = null;
+    let answeredForIndex = -1;
+
+    // Fluxo inicial: tenta ler cfg do link
+    let autoConfig = null;
+    if (b64Cfg) {
+      try { autoConfig = JSON.parse(atob(b64Cfg)); } catch {}
+    }
+
+    // Passos de UI
+    const show = (id) => { for (const sec of document.querySelectorAll("section")) sec.classList.add("hidden"); $(id).classList.remove("hidden"); };
+
+    // Início
+    if (autoConfig) {
+      connect(autoConfig);
+    } else {
+      show("#cfgStep");
+      $("#btnConnect").onclick = async () => {
+        try {
+          const cfgText = $("#cfg").value.trim();
+          const cfg = JSON.parse(cfgText);
+          connect(cfg);
+        } catch (e) { alert("Config inválida: " + e.message); }
+      };
+    }
+
+    async function connect(cfg) {
+      try {
+        app = initializeApp(cfg);
+        db  = getFirestore(app);
+        $("#connStatus").textContent = "Conectado!";
+        $("#room").value = presetRoom || "";
+        show("#joinStep");
+        $("#btnJoin").onclick = joinRoom;
+      } catch (e) {
+        alert("Falha ao conectar: " + e.message);
+      }
+    }
+
+    async function joinRoom() {
+      roomId = ($("#room").value || "").trim();
+      const name = ($("#name").value || "").trim();
+      if (!roomId || !name) { alert("Informe o código da sala e seu nome."); return; }
+
+      // cria/recupera id local do jogador para esta sala
+      const localKey = "playerId:" + roomId;
+      meId = localStorage.getItem(localKey) || Math.random().toString(36).slice(2);
+      localStorage.setItem(localKey, meId);
+
+      // cria/atualiza doc do jogador
+      await setDoc(doc(db, "rooms", roomId, "players", meId), {
+        name, score: 0, currentAnswer: null, answeredForIndex: -1
+      }, { merge: true });
+
+      subscribeRoom();
+    }
+
+    function subscribeRoom() {
+      const roomRef = doc(db, "rooms", roomId);
+      onSnapshot(roomRef, async (snap) => {
+        const data = snap.data();
+        if (!data) { alert("Sala não encontrada."); return; }
+
+        if (data.state === "lobby") {
+          show("#waitStep");
+          return;
+        }
+        if (data.state === "ranking") {
+          show("#endStep");
+          return;
+        }
+
+        // estado quiz
+        show("#quizStep");
+        $("#qIdx").textContent = String((data.currentIndex ?? 0) + 1);
+        $("#qTotal").textContent = data.total ?? "10";
+
+        // pergunta atual
+        const qDoc = await getDoc(doc(roomRef, "questions", String(data.currentIndex)));
+        const q = qDoc.data();
+
+        $("#question").textContent = q.question;
+
+        // cronômetro local baseado no serverTimestamp da sala
+        startLocalCountdown(data.questionStartAt, data.durationSec || 20);
+
+        // botões de resposta
+        const ops = $("#options"); ops.innerHTML = "";
+        const meRef = doc(roomRef, "players", meId);
+
+        // saber se já respondi esta pergunta
+        const meSnap = await getDoc(meRef);
+        const me = meSnap.data() || {};
+        answeredForIndex = me.answeredForIndex ?? -1;
+
+        q.options.forEach((opt, i) => {
+          const btn = document.createElement("button");
+          btn.className = "w-full px-4 py-3 rounded-lg border bg-white text-left disabled:opacity-60";
+          btn.textContent = (i+1) + ") " + opt;
+
+          const already = answeredForIndex === data.currentIndex;
+          btn.disabled = already;
+
+          btn.onclick = async () => {
+            if (already) return;
+            // grava resposta
+            await updateDoc(meRef, {
+              currentAnswer: i,
+              answeredForIndex: data.currentIndex
+            });
+            $("#hint").classList.remove("hidden");
+            // desabilita todos
+            for (const b of ops.querySelectorAll("button")) b.disabled = true;
+          };
+          ops.appendChild(btn);
+        });
+
+        $("#hint").classList.toggle("hidden", !(answeredForIndex === data.currentIndex));
+      });
+    }
+
+    function startLocalCountdown(questionStartAt, duration) {
+      if (localTimer) clearInterval(localTimer);
+      const startMs = questionStartAt?.toMillis ? questionStartAt.toMillis() : Date.now();
+      const bar = $("#bar");
+      localTimer = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - startMs) / 1000);
+        const left = Math.max(0, duration - elapsed);
+        $("#time").textContent = String(left);
+        const pct = Math.round((left / duration) * 100);
+        bar.style.width = pct + "%";
+        bar.className = "h-2 rounded " + (pct <= 25 ? "bg-red-500" : pct <= 60 ? "bg-yellow-500" : "bg-green-500");
+        if (left === 0) clearInterval(localTimer);
+      }, 250);
+    }
+  </script>
+</body>
+</html>
+``
